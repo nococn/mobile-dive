@@ -97,7 +97,21 @@ private final class FirstAnswer<T>: @unchecked Sendable {
     private static let retryPauses: [Double] = [0.4, 0.8, 1.6, 3.2]
     /// After these succeed the next state is the whole new tree, sent with the result.
     private static let settling: Set<String> = ["tap_id", "tap_name", "open_app", "paste", "macro"]
-    private enum SendResult { case sent, retry, stop }
+    /// `.sent(cmd)` when the relay stored the message; a v4 relay also hands back a queued
+    /// command on the same reply (nil when the queue was empty). `.retry` when it was not
+    /// taken (network drop, timeout, 5xx), keeping the result and words for the next try.
+    /// `.stop` when the relay closed the session (401/409/410) or the owner refused at a hard stop.
+    private enum SendResult { case sent([String: Any]?), retry, stop }
+    /// A command the relay handed back with a state ack, run before the next poll.
+    private var pendingCommand: [String: Any]?
+    /// The relay said a command is queued (`has_cmd`): ask once with wait=0 instead of long-polling.
+    private var probeNext = false
+    /// ScreenMoved in a row: two or more and the next poll is a wait=0 probe, so a command
+    /// queued while the screen keeps moving cannot starve.
+    private var movedStreak = 0
+    /// Last tool result, for the content-free `dbg` field (no args, labels or text).
+    private var lastTool = ""
+    private var lastOK = -1
 
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
@@ -160,8 +174,11 @@ private final class FirstAnswer<T>: @unchecked Sendable {
                 var failures = 0
                 while !closed, active, !Task.isCancelled {
                     let result = await sendState()
-                    if result == .sent { break }
-                    if result == .stop { active = false; break }
+                    if case .sent(let cmd) = result {
+                        if let cmd { take(cmd) }
+                        break
+                    }
+                    if case .stop = result { active = false; break }
                     failures += 1
                     counters["state-retry", default: 0] += 1
                     let pause = Self.retryPauses[min(failures - 1, Self.retryPauses.count - 1)]
@@ -170,11 +187,25 @@ private final class FirstAnswer<T>: @unchecked Sendable {
                 if closed || !active { break }
             }
             do {
-                if let cmd = try await waitCommand() {
+                var next: [String: Any]?
+                if let cmd = pendingCommand {
+                    // Handed back by the state ack: run it without entering a long-poll at all.
+                    pendingCommand = nil
+                    movedStreak = 0
+                    next = cmd
+                } else {
+                    let probe = probeNext || movedStreak >= 2
+                    next = try await waitCommand(probe: probe)
+                    probeNext = false
+                    movedStreak = 0
+                }
+                if let cmd = next {
                     lastActivity = now
                     await run(cmd)
                 }
             } catch is ScreenMoved {
+                movedStreak += 1
+                counters["moved", default: 0] += 1
                 continue
             } catch is CancellationError {
                 break
@@ -276,11 +307,34 @@ private final class FirstAnswer<T>: @unchecked Sendable {
         return allowed.view == view && allowed.code == verdict.code && allowed.hash == hash
     }
 
+    /// Keeps a command the relay handed over with a state ack for the next run, and moves the
+    /// device cursor past it, as a poll reply would.
+    private func take(_ cmd: [String: Any]) {
+        pendingCommand = cmd
+        counters["piggy", default: 0] += 1
+        if let n = cmd["n"] as? Int { cmdAfter = max(cmdAfter, n) }
+    }
+
+    /// Content-free numbers attached to each state message as the optional `dbg` field:
+    /// no screen text, labels, command args or tokens, only what a device run needs to tell
+    /// a stalled loop from a slow one.
+    private var diagnostics: [String: Any] {
+        [
+            "net": counters["net", default: 0],
+            "state-retry": counters["state-retry", default: 0],
+            "perform-timeout": counters["perform-timeout", default: 0],
+            "resync": counters["resync", default: 0],
+            "moved": counters["moved", default: 0],
+            "guard": counters["guard", default: 0],
+            "piggy": counters["piggy", default: 0],
+            "last_dseq": seq,
+            "last_tool": lastTool.isEmpty ? "none" : lastTool,
+            "last_ok": lastOK,
+        ]
+    }
+
     // MARK: State → relay
 
-    /// `.sent` when the relay stored the message; `.retry` when it was not taken (network
-    /// drop, timeout, 5xx), with the result and words kept for the next try; `.stop` when
-    /// the relay closed the session (401/409/410) or the owner refused at a hard stop.
     private func sendState() async -> SendResult {
         let stamp = changedAt
         let appNow = await currentApp()
@@ -340,6 +394,7 @@ private final class FirstAnswer<T>: @unchecked Sendable {
         if let result = pendingResult { message["res"] = result }
         let said = ownerWords
         if let said { message["say"] = said }
+        message["dbg"] = diagnostics
         counters["state", default: 0] += 1
         let reply = await post("v1/device/state", body: message)
         if reply["stop"] as? Bool == true { return .stop }
@@ -356,7 +411,11 @@ private final class FirstAnswer<T>: @unchecked Sendable {
         pendingResult = nil
         if ownerWords == said { ownerWords = nil }
         lastSentChange = stamp
-        return .sent
+        // A v4 relay hands a queued command back with the state ack. Older relays send
+        // neither field and the command is taken by the next poll as before.
+        if let cmd = reply["cmd"] as? [String: Any] { return .sent(cmd) }
+        if reply["has_cmd"] as? Bool == true { probeNext = true }
+        return .sent(nil)
     }
 
     /// Long side 540 px, JPEG 0.50; `crop` is [x0, y0, x1, y1] in 0…1 corners.
@@ -380,53 +439,46 @@ private final class FirstAnswer<T>: @unchecked Sendable {
 
     /// Long-poll for the next command. The wait is given up as soon as the
     /// screen moves or the owner types a reply, so the agent sees it immediately.
-    private func waitCommand() async throws -> [String: Any]? {
+    /// `probe` asks once with wait=0 and never watches: the relay said a command is
+    /// waiting (or the screen moved twice in a row), so nothing may starve.
+    private func waitCommand(probe: Bool = false) async throws -> [String: Any]? {
         guard let base = relay, var parts = URLComponents(url: base.appendingPathComponent("v1/device/next"),
                                                           resolvingAgainstBaseURL: false) else { return nil }
+        let waitMs = probe ? 0 : Int(min(pollMax, 20) * 1000)
         parts.queryItems = [URLQueryItem(name: "sid", value: sid), URLQueryItem(name: "after", value: String(cmdAfter)),
-                            URLQueryItem(name: "wait", value: String(Int(min(pollMax, 20) * 1000)))]
+                            URLQueryItem(name: "wait", value: String(waitMs))]
         guard let url = parts.url else { return nil }
         var request = URLRequest(url: url)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let lookedAt = lastSentChange
         let http = http
-        let network = Task { () -> Waited in
-            do {
-                let (data, response) = try await http.data(for: request)
-                guard let code = (response as? HTTPURLResponse)?.statusCode else { return .failed }
-                if code == 401 || code == 409 || code == 410 { return .stop }
-                guard code == 200 else { return .failed }
-                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failed }
-                if json["stop"] as? Bool == true { return .stop }
-                if json["resync"] as? Bool == true { return .resync }
-                if let cmd = json["cmd"] as? [String: Any] { return .command(cmd) }
-                return .idle
-            } catch {
-                // The task is cancelled when the screen moves; that is not a network failure.
-                return Task.isCancelled ? .idle : .failed
-            }
-        }
-        let watch = Task { [weak self] () -> Waited in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(80))
-                guard let self else { return .idle }
-                if self.closed || !self.active { return .stop }
-                if self.ownerWords != nil { return .moved }
-                if self.changedAt > lookedAt + 0.001, self.now - self.changedAt >= 0.12 { return .moved }
-            }
-            return .idle
-        }
+        // Both sides run as child tasks of the group, so cancelAll() cancels the real
+        // long-poll request and the watch loop at once. (Awaiting an outer Task's `.value`
+        // inside the group kept the group alive until that task finished on its own: when
+        // the command came back on a still screen the loop sat on the watch that could
+        // never end, and when the screen moved the long-poll stayed up for its full 20 s.)
         let answer = await withTaskGroup(of: Waited.self) { group -> Waited in
-            group.addTask { await network.value }
-            group.addTask { await watch.value }
-            let first = await group.next() ?? .idle
+            group.addTask { await Self.fetchNext(http, request) }
+            if !probe {
+                group.addTask { [weak self] in
+                    guard let self else { return .idle }
+                    return await self.watchScreen(since: lookedAt)
+                }
+            }
+            var first = await group.next() ?? .idle
             group.cancelAll()
+            if case .moved = first {
+                // A command that already came back in the same moment as the move is kept:
+                // it is not acked (cmdAfter unchanged) unless it is returned here.
+                for await rest in group {
+                    if case .command(let cmd) = rest { first = .command(cmd); break }
+                }
+            }
             return first
         }
-        network.cancel(); watch.cancel()
         switch answer {
         case .command(let cmd):
-            if let n = cmd["n"] as? Int { cmdAfter = n }
+            if let n = cmd["n"] as? Int { cmdAfter = max(cmdAfter, n) }
             return cmd
         case .moved: throw ScreenMoved()
         case .resync:
@@ -443,6 +495,35 @@ private final class FirstAnswer<T>: @unchecked Sendable {
             return nil
         case .idle: return nil
         }
+    }
+
+    /// GET /v1/device/next. A child task of the wait group: cancellation stops the request.
+    private nonisolated static func fetchNext(_ http: URLSession, _ request: URLRequest) async -> Waited {
+        do {
+            let (data, response) = try await http.data(for: request)
+            guard let code = (response as? HTTPURLResponse)?.statusCode else { return .failed }
+            if code == 401 || code == 409 || code == 410 { return .stop }
+            guard code == 200 else { return .failed }
+            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failed }
+            if json["stop"] as? Bool == true { return .stop }
+            if json["resync"] as? Bool == true { return .resync }
+            if let cmd = json["cmd"] as? [String: Any] { return .command(cmd) }
+            return .idle
+        } catch {
+            // The task is cancelled when the screen moves; that is not a network failure.
+            return Task.isCancelled ? .idle : .failed
+        }
+    }
+
+    /// Runs beside the poll: gives up when the screen moves or the owner types.
+    private func watchScreen(since lookedAt: Double) async -> Waited {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(80))
+            if closed || !active { return .stop }
+            if ownerWords != nil { return .moved }
+            if changedAt > lookedAt + 0.001, now - changedAt >= 0.12 { return .moved }
+        }
+        return .idle
     }
 
     private func run(_ cmd: [String: Any]) async {
@@ -486,6 +567,7 @@ private final class FirstAnswer<T>: @unchecked Sendable {
             if doneOrder.count > 32 { done.removeValue(forKey: doneOrder.removeFirst()) }
         }
         counters[tool.isEmpty ? "other" : tool, default: 0] += 1
+        lastTool = tool; lastOK = result.ok ? 1 : 0
         onStep?(result.ok ? .success : .failed)
         lastActivity = now
     }
