@@ -2,6 +2,18 @@ import CoreGraphics
 import Foundation
 import UIKit
 
+/// First answer wins (a value or the deadline); later ones are dropped.
+private final class FirstAnswer<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func finish(_ value: T, _ continuation: CheckedContinuation<T, Never>) {
+        lock.lock(); defer { lock.unlock() }
+        guard !done else { return }
+        done = true
+        continuation.resume(returning: value)
+    }
+}
+
 /// The Pickle Bridge call. An agent outside the phone (Pickle, or any client
 /// that speaks bridge-worker/) drives it through the relay: the phone opens the
 /// session, says what is on screen as compact text (a small picture only as a
@@ -81,6 +93,12 @@ import UIKit
     private var done: [String: [String: Any]] = [:]
     private var doneOrder: [String] = []
 
+    /// Pauses between tries when the relay did not take a state message: 0.4, 0.8, 1.6, then 3.2 s.
+    private static let retryPauses: [Double] = [0.4, 0.8, 1.6, 3.2]
+    /// After these succeed the next state is the whole new tree, sent with the result.
+    private static let settling: Set<String> = ["tap_id", "tap_name", "open_app", "paste", "macro"]
+    private enum SendResult { case sent, retry, stop }
+
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     private let http: URLSession = {
@@ -136,7 +154,20 @@ import UIKit
             try Task.checkCancellation()
             if now - connectedAt > limits.hardTTL { counters["ttl", default: 0] += 1; break }
             if needsState {
-                guard await sendState() else { break }   // owner said no at a hard stop or relay closed session
+                // A state the relay did not take (network drop, timeout, 5xx) is tried again
+                // after a short backoff instead of ending the call. Only 401, an explicit
+                // stop, or the owner's refusal at a hard stop ends it.
+                var failures = 0
+                while !closed, active, !Task.isCancelled {
+                    let result = await sendState()
+                    if result == .sent { break }
+                    if result == .stop { active = false; break }
+                    failures += 1
+                    counters["state-retry", default: 0] += 1
+                    let pause = Self.retryPauses[min(failures - 1, Self.retryPauses.count - 1)]
+                    try? await Task.sleep(for: .milliseconds(Int(pause * 1000)))
+                }
+                if closed || !active { break }
             }
             do {
                 if let cmd = try await waitCommand() {
@@ -217,10 +248,27 @@ import UIKit
     private func nextSeq() -> Int { seq += 1; return seq }
 
     private func currentApp() async -> String {
-        if front.isEmpty, let fetched = await appName?(), !fetched.isEmpty {
-            front = fetched
+        if front.isEmpty {
+            let fetched: String? = await bounded(1200, fallback: nil) { () -> String? in await self.appName?() }
+            if let fetched, !fetched.isEmpty { front = fetched }
         }
         return front
+    }
+
+    /// Runs `work` but stops waiting after `milliseconds`: a native read that never answers
+    /// (a stalled local control link) must not freeze the bridge loop.
+    private func bounded<T>(_ milliseconds: Int, fallback: T, _ work: @escaping () async -> T) async -> T {
+        let gate = FirstAnswer<T>()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+            Task {
+                let value = await work()
+                gate.finish(value, continuation)
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(milliseconds))
+                gate.finish(fallback, continuation)
+            }
+        }
     }
 
     private func isScreenAllowed(_ verdict: SecurityGuard.Verdict, hash: String) -> Bool {
@@ -230,11 +278,13 @@ import UIKit
 
     // MARK: State → relay
 
-    /// Returns false when the owner said no at a hard stop or the relay closed the session.
-    private func sendState() async -> Bool {
+    /// `.sent` when the relay stored the message; `.retry` when it was not taken (network
+    /// drop, timeout, 5xx), with the result and words kept for the next try; `.stop` when
+    /// the relay closed the session (401/409/410) or the owner refused at a hard stop.
+    private func sendState() async -> SendResult {
         let stamp = changedAt
         let appNow = await currentApp()
-        let namesNow = await controls?()
+        let namesNow: ControlNames? = await bounded(3000, fallback: nil) { () -> ControlNames? in await self.controls?() }
         names = namesNow
 
         let guardOn = BridgeLimits.saved.guardEnabled
@@ -249,21 +299,22 @@ import UIKit
                     "v": 1, "seq": nextSeq(), "view": view, "m": "guard",
                     "guard": ["code": verdict.code],
                 ]
-                if let result = pendingResult { guardBody["res"] = result; pendingResult = nil }
+                if let result = pendingResult { guardBody["res"] = result }
                 let guardReply = await post("v1/device/state", body: guardBody)
-                if guardReply["stop"] as? Bool == true { return false }
+                if guardReply["stop"] as? Bool == true { return .stop }
+                if guardReply.isEmpty { return .retry }   // not taken: the guard goes out again
+                pendingResult = nil
                 lastSentChange = stamp
                 let allowed = await consent("\(verdict.why) 이 화면에서 계속 허용할까요?")
-                guard allowed else { return false }
+                guard allowed else { return .stop }
                 allowedScreen = (view: view, code: verdict.code, hash: screenHash)
                 pendingMode = "tree"
+                serializer.reset()
             }
         }
 
         let mode = pendingMode
-        pendingMode = nil
         let crop = pendingCrop
-        pendingCrop = nil
         let options: CompactTreeSerializer.Options = mode == "detail"
             ? CompactTreeSerializer.Options(maxNodes: 80, labelCap: 80, interactiveOnly: false,
                                             hideKeyboardKeys: true, omitSecure: guardOn)
@@ -286,12 +337,26 @@ import UIKit
         } else {
             message = ["v": 1, "seq": nextSeq(), "view": view, "m": "err", "e": "no_tree"]
         }
-        lastSentChange = stamp
-        if let result = pendingResult { message["res"] = result; pendingResult = nil }
-        if let said = ownerWords { message["say"] = said; ownerWords = nil }
+        if let result = pendingResult { message["res"] = result }
+        let said = ownerWords
+        if let said { message["say"] = said }
         counters["state", default: 0] += 1
         let reply = await post("v1/device/state", body: message)
-        return reply["stop"] as? Bool != true
+        if reply["stop"] as? Bool == true { return .stop }
+        if reply.isEmpty {
+            // Not taken (network drop, timeout, server error). Keep the result, the owner's
+            // words and a full tree so the retry carries all of them again.
+            pendingMode = mode == "image" ? "image" : "tree"
+            pendingCrop = crop
+            serializer.reset()
+            return .retry
+        }
+        pendingMode = nil
+        pendingCrop = nil
+        pendingResult = nil
+        if ownerWords == said { ownerWords = nil }
+        lastSentChange = stamp
+        return .sent
     }
 
     /// Long side 540 px, JPEG 0.50; `crop` is [x0, y0, x1, y1] in 0…1 corners.
@@ -311,7 +376,7 @@ import UIKit
     // MARK: Commands
 
     private struct ScreenMoved: Error {}
-    private enum Waited { case command([String: Any]), idle, stop, moved, resync }
+    private enum Waited { case command([String: Any]), idle, stop, moved, resync, failed }
 
     /// Long-poll for the next command. The wait is given up as soon as the
     /// screen moves or the owner types a reply, so the agent sees it immediately.
@@ -328,15 +393,17 @@ import UIKit
         let network = Task { () -> Waited in
             do {
                 let (data, response) = try await http.data(for: request)
-                guard let code = (response as? HTTPURLResponse)?.statusCode else { return .idle }
+                guard let code = (response as? HTTPURLResponse)?.statusCode else { return .failed }
                 if code == 401 || code == 409 || code == 410 { return .stop }
-                guard code == 200, let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .idle }
+                guard code == 200 else { return .failed }
+                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failed }
                 if json["stop"] as? Bool == true { return .stop }
                 if json["resync"] as? Bool == true { return .resync }
                 if let cmd = json["cmd"] as? [String: Any] { return .command(cmd) }
                 return .idle
             } catch {
-                return .idle
+                // The task is cancelled when the screen moves; that is not a network failure.
+                return Task.isCancelled ? .idle : .failed
             }
         }
         let watch = Task { [weak self] () -> Waited in
@@ -365,9 +432,15 @@ import UIKit
         case .resync:
             // The relay lost its copy of the last state (DO evicted while idle):
             // send the whole tree again immediately.
-            pendingMode = "tree"; serializer.reset(); lastSentChange = -1
+            counters["resync", default: 0] += 1
+            pendingMode = "tree"; pendingCrop = nil; serializer.reset(); lastSentChange = -1
             return nil
         case .stop: active = false; return nil
+        case .failed:
+            // Relay unreachable for a moment: pause before the next poll instead of spinning.
+            counters["net", default: 0] += 1
+            try? await Task.sleep(for: .milliseconds(700))
+            return nil
         case .idle: return nil
         }
     }
@@ -396,7 +469,17 @@ import UIKit
                 result = await apply(tool, args)
             }
         }
-        let outcome: [String: Any] = ["cid": cid, "ok": result.ok, "ms": Int((now - started) * 1000), "note": String(result.note.prefix(160))]
+        let took = Int((now - started) * 1000)
+        // An action that changes the screen: let the new screen settle and send the whole tree
+        // in the same state message as the result, so the agent gets both in one round trip
+        // and needs no follow-up observe.
+        if result.ok, Self.settling.contains(tool) {
+            await settle()
+            serializer.reset()
+            pendingMode = "tree"
+            pendingCrop = nil
+        }
+        let outcome: [String: Any] = ["cid": cid, "ok": result.ok, "ms": took, "note": String(result.note.prefix(160))]
         pendingResult = outcome
         if !cid.isEmpty {
             done[cid] = outcome; doneOrder.append(cid)
@@ -405,6 +488,16 @@ import UIKit
         counters[tool.isEmpty ? "other" : tool, default: 0] += 1
         onStep?(result.ok ? .success : .failed)
         lastActivity = now
+    }
+
+    /// At least 300 ms, then until the outline has been still for 220 ms, at most 800 ms.
+    private func settle() async {
+        let began = now
+        try? await Task.sleep(for: .milliseconds(300))
+        while !closed, active, !Task.isCancelled, now - began < 0.8 {
+            if now - changedAt >= 0.22 { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     private func pasteWiring() -> KoreanPasteHelper.Wiring {
@@ -542,7 +635,10 @@ import UIKit
 
     private func deliver(_ gesture: Gesture) async -> Bool {
         guard let perform, gesture.valid, alive else { return false }
-        return (try? await perform(gesture)) == true
+        // A gesture that never answers (a stalled local control link) must not freeze the loop.
+        let sent: Bool? = await bounded(6000, fallback: nil) { () -> Bool? in (try? await perform(gesture)) == true }
+        if sent == nil { counters["perform-timeout", default: 0] += 1 }
+        return sent == true
     }
 
     private func deliverPaste(_ text: String) async -> Bool {
