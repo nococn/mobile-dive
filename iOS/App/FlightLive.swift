@@ -100,10 +100,13 @@ import AVFAudio
         case .skydive:account.signedIn
         case .mix:RouterVault.saved
         case .phone:PhoneMind.shared.state == .ready
+        case .bridge:BridgeVault.configured
         }
     }
     /// The AI on this iPhone became ready, or stopped being it.
     func mindChanged(){if phase == .idle,!signingIn {signedIn=connected}}
+    /// Pickle Bridge relay URL or token was saved or forgotten.
+    func bridgeChanged(){if phase == .idle,!signingIn {signedIn=connected}}
     func use(_ next:Brain){
         guard phase == .idle,!signingIn,next != brain else {return}
         Brain.chosen=next;brain=next;signedIn=connected;lastAnswer=nil;dismissError()
@@ -115,6 +118,7 @@ import AVFAudio
         case .phone:
             MindLog.began("\(FlightReport.heading(nil)) · \(FlightReport.device) · \(PhoneMind.shared.facts) · \(MindLog.vitals())")
             return RouterCall(here:.shared)
+        case .bridge:return BridgeCall()
         }
     }
     private var knownPhase="idle"
@@ -193,7 +197,7 @@ import AVFAudio
         guard phase == .idle,!signingIn else {return}
         let before=brain
         if let next {use(next)}
-        guard !signedIn,brain != .phone else {return}
+        guard !signedIn,brain != .phone,brain != .bridge else {return}
         signingIn=true;dismissError()
         auth=Task{
             defer {signingIn=false;signedIn=connected;auth=nil}
@@ -215,7 +219,7 @@ import AVFAudio
         return nil
     }
     func signOut(){
-        guard !signingIn,phase == .idle,brain != .phone else {return}
+        guard !signingIn,phase == .idle,brain != .phone,brain != .bridge else {return}
         do {if brain.routed {try RouterVault.clear()} else {try account.logout()};signedIn=false;lastAnswer=nil;dismissError()}
         catch {explain(.account("Unlock your phone and try again."))}
     }
@@ -587,10 +591,10 @@ import AVFAudio
     private func readable(_ e:Error)->FlightFault {
         if let fault=e as? FlightFault {return fault}
         if let problem=e as? FlightAssets.Problem {return problem.fault.traced("\(problem) · \(FlightAssets.source)")}
-        if let glide=e as? GlideError {return glide.account ? .account(glide.message,at:brain.account) : .service(glide.message,by:brain.routed ? "OpenRouter" : "Skydive")}
+        if let glide=e as? GlideError {return glide.account ? .account(glide.message,at:brain.account) : .service(glide.message,by:brain.routed ? "OpenRouter" : brain == .bridge ? "Pickle Bridge" : "Skydive")}
         let code=e as NSError
         if brain == .phone {return .session("The AI on this iPhone stopped.").traced("\(code.domain) \(code.code) \(code.localizedDescription.prefix(160))")}
-        return .service("Couldn’t reach \(brain.routed ? "OpenRouter" : "OpenAI").",by:brain.routed ? "OpenRouter" : "Skydive").traced("\(code.domain) \(code.code)")
+        return .service("Couldn’t reach \(brain.routed ? "OpenRouter" : brain == .bridge ? "Pickle Bridge" : "OpenAI").",by:brain.routed ? "OpenRouter" : brain == .bridge ? "Pickle Bridge" : "Skydive").traced("\(code.domain) \(code.code)")
     }
     private func check(_ id:UUID)throws {
         try Task.checkCancellation()
@@ -719,6 +723,21 @@ import AVFAudio
         service.onFrame={ [weak self] in if self?.ticket==id {self?.frames+=1} }
         (service as? RouterCall)?.controls={ [weak self] in await self?.driver?.controls() }
         (service as? RouterCall)?.onStage={ [weak self] in if self?.ticket==id {self?.activity.show($0)} }
+        if let bridge=service as? BridgeCall {
+            bridge.controls={ [weak self] in await self?.driver?.controls() }
+            bridge.pasteNative={ [weak self] text in
+                guard let self else {throw CancellationError()}
+                return try await self.deliverPaste(text,id:id)
+            }
+            bridge.setPasteboard={ [weak self] text in
+                guard let self,self.ticket==id,let driver=self.driver else {return false}
+                return await driver.setPasteboard(text,before:self.now+10) == .sent
+            }
+            bridge.appName={ [weak self] in
+                guard let self,self.ticket==id,self.pid>0,let driver=self.driver else {return nil}
+                return await driver.name(of:self.pid)
+            }
+        }
         service.onError={ [weak self,weak service] reason in
             if let self,let service {self.dropped(id,service,reason,code:"service-end")}
         }
@@ -828,12 +847,16 @@ import AVFAudio
     }
     /// Without the app in front, a report of steps says little.
     private func tell(_ front:Int32) {
-        guard brain == .phone,let driver else {return}
+        guard brain == .phone || brain == .bridge,let driver else {return}
         (session as? RouterCall)?.front=""
+        (session as? BridgeCall)?.front=""
         Task {
             guard let name=await driver.name(of:front) else {return}
-            MindLog.add("in front: \(name)")
-            if pid==front {(session as? RouterCall)?.front=name}
+            if brain == .phone {MindLog.add("in front: \(name)")}
+            if pid==front {
+                (session as? RouterCall)?.front=name
+                (session as? BridgeCall)?.front=name
+            }
         }
     }
     private func ready(_ id:UUID)->Bool {
@@ -1031,6 +1054,29 @@ import AVFAudio
         let moved=capture.lastFrameAt>issued
         revision &+= 1;changed=issued
         service.changeView(revision,after:moved ? issued : capture.lastFrameAt-0.001)
+        return true
+    }
+    /// Paste over RSD with the same foreground-view, contrast and serialization checks as deliver().
+    private func deliverPaste(_ text:String,id:UUID) async throws -> Bool {
+        guard ticket==id else {return false}
+        guard ready(id),!pending,let driver,let capture,let frame=capture.latestFrame,
+              let service=session,service.alive else {
+            return refuse("paste refused: ready \(ready(id)), busy \(pending)")
+        }
+        pending=true
+        defer {if self.ticket==id {pending=false}}
+        let origin=now,view=revision
+        guard ScreenFrame.hasContrast(frame) else {return refuse("the screen is blank or hidden")}
+        if now<tapped+0.2 {
+            try await Task.sleep(for:.seconds(tapped+0.2-now))
+        }
+        try check(id)
+        let deadline=origin+15.0
+        guard now<deadline,ready(id),revision==view,service.alive else {return refuse("paste stale view")}
+        let sent=await driver.paste(text,before:deadline)
+        try check(id)
+        guard sent == .sent else {return refuse("iOS paste answered \(sent)")}
+        events+=1
         return true
     }
     func stop(){follow=nil;tries=9;finish(nil,code:"stopped")}

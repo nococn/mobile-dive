@@ -833,6 +833,8 @@ enum Input {
     Touch(Vec<Touch>),
     Type(Vec<Stroke>),
     Paste(String),
+    /// Sets the device general pasteboard over RSD without pressing Command-V (works in background).
+    Pasteboard(String),
     Button(u64, u64, u64),
     AppSwitcher,
     Spotlight,
@@ -966,6 +968,14 @@ pub unsafe extern "C" fn rr_device_type_layout(device: *mut RRDevice, words: *co
 pub unsafe extern "C" fn rr_device_paste(device: *mut RRDevice, text: *const c_char) -> *mut c_char {
     let text = (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().ok()).flatten();
     unsafe { run(device, text.map(|t| Input::Paste(t.to_string())).ok_or("bad text".to_string())) }
+}
+
+/// # Safety
+/// `device` came from rr_device_open and wasn't closed; `text` is null or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn rr_device_pasteboard_set(device: *mut RRDevice, text: *const c_char) -> *mut c_char {
+    let text = (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().ok()).flatten();
+    unsafe { run(device, text.map(|t| Input::Pasteboard(t.to_string())).ok_or("bad text".to_string())) }
 }
 
 /// # Safety
@@ -1323,7 +1333,7 @@ fn input_time(input: &Input) -> Duration {
         Input::Touch(steps) => steps.iter().map(|s| if let Touch::Wait(ms) = s { *ms } else { 0 }).sum(),
         Input::Type(strokes) => strokes.len() as u64 * 200,
         // Sent once for each kind of text it is put in as (three), at 50 KB/s at least.
-        Input::Paste(text) => 5_000 + text.len() as u64 * 3 / 50,
+        Input::Paste(text) | Input::Pasteboard(text) => 5_000 + text.len() as u64 * 3 / 50,
         Input::Button(_, _, hold) => *hold,
         Input::AppSwitcher => 200,
         Input::Spotlight => 80,
@@ -1726,6 +1736,11 @@ async fn send(link: &mut Link, input: &Input) -> Result<(), String> {
                 Step::Key(LEFT_COMMAND, ButtonState::Down), Step::Key(KEY_V, ButtonState::Down),
                 Step::Key(KEY_V, ButtonState::Up), Step::Key(LEFT_COMMAND, ButtonState::Up),
             ]).await
+        }
+        Input::Pasteboard(text) => {
+            let mut board = PasteboardServiceClient::connect_rsd(&mut link.handle, &mut link.handshake)
+                .await.map_err(|e| format!("pasteboard service: {e:?}"))?;
+            board.set_text(text, GENERAL_PASTEBOARD).await.map_err(|e| format!("pasteboard: {e:?}"))
         }
         Input::Type(strokes) => press(link, &type_steps(strokes)).await,
         Input::Spotlight => press(link, &[

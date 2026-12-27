@@ -258,4 +258,24 @@ final class FlightDriver:@unchecked Sendable {
             return TapReceipt.consume(p){rr_string_free($0)} == .accepted ? .sent : .uncertain
         }
     }
+    /// Paste text of any script in one step via paired pasteboard service + Command-V.
+    func paste(_ text: String, before: TimeInterval) async -> Delivery {
+        let bytes = text.utf8.count
+        guard bytes > 0, bytes <= 12_000, !text.contains("\u{0}") else { return .changed }
+        return await serial { [self] in
+            guard !stopped, let d = link.device, ProcessInfo.processInfo.systemUptime < before else { return .changed }
+            guard let answer = text.withCString({ rr_device_paste(d, $0) }) else { return .uncertain }
+            return TapReceipt.consume(answer) { rr_string_free($0) } == .accepted ? .sent : .uncertain
+        }
+    }
+    /// Write (or clear with "") the device general pasteboard over RSD without pressing Command-V.
+    func setPasteboard(_ text: String, before: TimeInterval) async -> Delivery {
+        let bytes = text.utf8.count
+        guard bytes <= 12_000, !text.contains("\u{0}") else { return .changed }
+        return await serial { [self] in
+            guard !stopped, let d = link.device, ProcessInfo.processInfo.systemUptime < before else { return .changed }
+            guard let answer = text.withCString({ rr_device_pasteboard_set(d, $0) }) else { return .uncertain }
+            return TapReceipt.consume(answer) { rr_string_free($0) } == .accepted ? .sent : .uncertain
+        }
+    }
 }

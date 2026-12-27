@@ -23,6 +23,10 @@ struct ControlNames:Decodable, Sendable {
         var back:Bool?
         /// Of a switch.
         var on:Bool?
+        /// A key of the on-screen keyboard (Context.rs.patch). Left out of the bridge tree.
+        var key:Bool?
+        /// A field whose text iOS hides (XCUIElementTypeSecureTextField == 50). Always a hard stop.
+        var secure:Bool?
         func holds(_ other:Self)->Bool {(left...left+wide).contains(other.x) && (top...top+tall).contains(other.y)}
     }
     let ok:Bool

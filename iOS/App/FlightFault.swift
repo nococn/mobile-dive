@@ -79,6 +79,12 @@ extension FlightFault {
         message: "This iPhone is offline, and iOS didn’t open the local connection.",
         steps: ["Join a Wi-Fi network. It doesn’t need internet access.",
                 "Tap **Try again**."])
+    /// Free SideStore build without embedded NetworkExtension: requires an external 10.7.0.1 loopback VPN.
+    static let externalVPN = Self(code: 21, title: "외부 루프백 VPN을 켜세요",
+        message: "이 무료 빌드에는 내장 VPN이 없어 Clash Mi·sing-box·LocalDevVPN·StosVPN 등 외부 10.7.0.1 루프백 VPN이 켜져 있어야 합니다.",
+        steps: ["Clash Mi(App Store 무료) 등에서 10.7.0.1 루프백 프로필 VPN을 켜세요.",
+                "이미 LocalDevVPN/StosVPN이 설치돼 있다면 그것을 켜세요.",
+                "Wi-Fi에 연결된 상태에서 돌아와 **Try again**을 누르세요."])
     static let vpnLost = Self(code: 22, title: "The local VPN stopped",
         message: "Something turned it off, usually another VPN reconnecting.",
         steps: ["Disconnect your other VPN, or turn off its **Connect On Demand**.",

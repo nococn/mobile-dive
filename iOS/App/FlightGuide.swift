@@ -10,6 +10,8 @@ struct FlightGuide: View {
     let test: () -> Void
     /// Opens the page about OpenRouter, once it was picked.
     let router: () -> Void
+    /// Opens Pickle Bridge relay setup, once bridge was picked.
+    let bridge: () -> Void
     /// Lists the ways to do without ChatGPT.
     let more: () -> Void
     private let mind = PhoneMind.shared
@@ -69,6 +71,9 @@ struct FlightGuide: View {
         if complete { return Page(title: "You’re all set", words: "Start a call, share your screen and say what you need.", note: "iOS asks for your screen and microphone every time.") }
         if verified {
             if model.brain == .phone { return local }
+            if model.brain == .bridge {
+                return Page(title: "Set up Pickle Bridge", words: "Your iPhone is ready. Enter your Cloudflare Worker relay URL and device token.")
+            }
             return model.brain.routed
                 ? Page(title: "Connect OpenRouter", words: "Your iPhone is ready. Connect the account that runs your own models.")
                 : Page(title: "Connect ChatGPT", words: "Your iPhone is ready. Skydive comes with ChatGPT Pro and Business Premium. Plus has a limited trial.",
@@ -271,6 +276,7 @@ struct FlightGuide: View {
             default: button(PhoneMind.here ? "Set up" : "Download", "connect", action: mind.prepare)
             }
         }
+        else if model.brain == .bridge { button("Set up the bridge", "connect", action: bridge) }
         else if model.brain.routed { button("Connect OpenRouter", "connect", action: router) }
         else { button("Sign in with ChatGPT", "connect") { model.signIn() } }
     }

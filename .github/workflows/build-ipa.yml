@@ -1,0 +1,181 @@
+# Mobile Dive (Pickle Bridge fork) — GitHub Actions 빌드 워크플로 (v2)
+#
+# · 기본 `build` 잡: 무료 SideStore / AltStore 설치용 무서명 `.ipa`를 무료 GitHub-hosted 러너로 생성.
+#   (`external-vpn-sidestore.patch`가 적용된 상태라면 NetworkExtension·유료 entitlement가
+#    제거돼 있어, 이 무서명 .ipa를 SideStore에 넣으면 무료 Apple ID로 바로 서명·설치 가능!)
+#   실행 시 iPhone에서 Clash Mi(clashmi-loopback.yaml) / LocalDevVPN / StosVPN을 켜 두면 됨.
+# · 선택 `signed` 잡: 유료 Apple Developer Program($99/년) 시크릿이 있을 때만 수동 실행.
+# · 러너: xcode-27 (macOS 27 arm64, Xcode 27.3 / iOS 27.3 SDK).
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "Build a signed .ipa (optional, requires paid ADP secrets)"
+        type: boolean
+        default: false
+  push:
+    branches: [pickle-bridge]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 27.3 (or latest Xcode 27)
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          if [ -d /Applications/Xcode_27.3.app ]; then
+            XCODE_APP="/Applications/Xcode_27.3.app"
+          else
+            XCODE_APP=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1)
+          fi
+          echo "Selected Xcode: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen, Rust 1.95.0 and the iOS target
+        run: |
+          brew install xcodegen
+          xcodebuild -version >/dev/null
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+
+      - name: Cache SDK and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/sdk.zip
+            build/SDK
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+          key: mobile-dive-sdk-${{ runner.os }}-${{ hashFiles('Tools/prepare-media.sh', 'iOS/Vendor/RoamRun/RoamRunDevice/Cargo.lock', 'iOS/Vendor/Context/DiveFlight.lock') }}
+
+      - name: Prepare (vendored Rust, WebRTC 159, CoreAIModels, XcodeGen project)
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+          FLIGHT_FETCH_LOCKED=1 bash Tools/prepare.sh
+
+      - name: Archive (unsigned — ready for SideStore free Apple ID signing)
+        run: |
+          cd build/TestFlight/src
+          xcodebuild -project MobileDive.xcodeproj -scheme MobileDive \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/MobileDive.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO archive
+
+      - name: Package .ipa for SideStore
+        run: |
+          APP="$RUNNER_TEMP/MobileDive.xcarchive/Products/Applications/MobileDive.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP" && zip -qry MobileDive-PickleBridge-SideStore.ipa Payload
+          ls -lh MobileDive-PickleBridge-SideStore.ipa
+          shasum -a 256 MobileDive-PickleBridge-SideStore.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileDive-PickleBridge-SideStore-ipa
+          path: ${{ runner.temp }}/MobileDive-PickleBridge-SideStore.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+  # Optional: Signed .ipa for a paid Apple Developer Program team ($99/yr).
+  # Secrets: TEAM_ID, ASC_KEY_P8 (base64 of the .p8), KEY_ID, ISSUER_ID.
+  signed:
+    if: github.event_name == 'workflow_dispatch' && inputs.sign == true
+    needs: build
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      KEY_ID: ${{ secrets.KEY_ID }}
+      ISSUER_ID: ${{ secrets.ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 27.3
+        run: sudo xcode-select -s /Applications/Xcode_27.3.app
+
+      - name: Cache SDK and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/sdk.zip
+            build/SDK
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup
+          key: mobile-dive-sdk-${{ runner.os }}-${{ hashFiles('Tools/prepare-media.sh', 'iOS/Vendor/RoamRun/RoamRunDevice/Cargo.lock', 'iOS/Vendor/Context/DiveFlight.lock') }}
+
+      - name: Install XcodeGen and Rust
+        run: |
+          brew install xcodegen
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+
+      - name: Prepare
+        run: FLIGHT_FETCH_LOCKED=1 bash Tools/prepare.sh
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+
+      - name: App Store Connect key
+        run: |
+          printf '%s' "${{ secrets.ASC_KEY_P8 }}" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+
+      - name: Archive (signed, automatic)
+        run: |
+          cd build/TestFlight/src
+          xcodebuild -project MobileDive.xcodeproj -scheme MobileDive \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/MobileDive.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+            archive
+
+      - name: Export signed .ipa (development)
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>development</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/MobileDive.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/out" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+          ls -lh "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileDive-signed-ipa
+          path: ${{ runner.temp }}/out/*.ipa
+          if-no-files-found: error
+          retention-days: 7

@@ -27,8 +27,8 @@ targets:
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1"
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.pallavag.skydive.live
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_FLIGHT"
+        PRODUCT_BUNDLE_IDENTIFIER: com.pickle.mobiledive.bridge
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_FLIGHT DIVE_EXTERNAL_VPN"
         SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)"
         # Apple's model package names functions that early betas of iOS 27 lack. The app never calls them, so it still opens there.
@@ -43,21 +43,12 @@ targets:
         # Named as an input so that it runs after the copy, also when rebuilding.
         inputFiles: [$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/FluidAudio_LuxTtsG2pResources.bundle]
         script: rm -rf "$SCRIPT_INPUT_FILE_0"
-    # The second Keychain group holds only the state of the Control Center button.
-    entitlements:
-      path: MobileDive.entitlements
-      properties:
-        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
-        # The model on the phone: the Neural Engine while another app is in front, and room for 4 GB.
-        com.apple.developer.background-tasks.continued-processing.inference: true
-        com.apple.developer.kernel.increased-memory-limit: true
-        keychain-access-groups:
-          - "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)"
-          - "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).Controls"
+    # Free Apple ID / SideStore build: no NetworkExtension, no Background Inference,
+    # no Increased Memory Limit, and no shared extension Keychain group.
+    # Uses an external 10.7.0.1 loopback VPN (Clash Mi / sing-box / LocalDevVPN / StosVPN).
     info:
       path: Info.plist
       properties:
-        DiveControlGroup: $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER).Controls
         NSSupportsLiveActivities: true
         CFBundleDisplayName: Mobile Dive
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -76,67 +67,15 @@ targets:
         NSBonjourServices: ["_remotepairing-pairable-host._tcp", "_remotepairing._tcp"]
         BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).pairing.*", "$(PRODUCT_BUNDLE_IDENTIFIER).mind.*"]
     dependencies:
-      - target: MobileDiveRoute
-        embed: true
-      - target: DiveControls
-        embed: true
       - package: DiveVoice
       - package: DiveMind
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
-      - sdk: NetworkExtension.framework
       - framework: WebRTC.xcframework
         embed: true
         codeSign: true
       - framework: libroamrun_device.a
         embed: false
-  MobileDiveRoute:
-    type: app-extension
-    platform: iOS
-    sources: [Route]
-    info:
-      path: RouteInfo.plist
-      properties:
-        CFBundleDisplayName: Mobile Dive Local
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
-    settings:
-      base:
-        TARGETED_DEVICE_FAMILY: "1"
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.pallavag.skydive.live.route
-        CODE_SIGN_ENTITLEMENTS: Flight.entitlements
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_FLIGHT"
-        APPLICATION_EXTENSION_API_ONLY: YES
-        SKIP_INSTALL: YES
-    dependencies:
-      - sdk: NetworkExtension.framework
-  DiveControls:
-    type: app-extension
-    platform: iOS
-    sources: [Controls, App/CallControl.swift, App/CallStage.swift]
-    info:
-      path: ControlsInfo.plist
-      properties:
-        CFBundleDisplayName: Mobile Dive
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        # Its own identifier is the group it shares with the app.
-        DiveControlGroup: $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
-    settings:
-      base:
-        TARGETED_DEVICE_FAMILY: "1"
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.pallavag.skydive.live.Controls
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DIVE_CONTROL_EXTENSION"
-        APPLICATION_EXTENSION_API_ONLY: YES
-        SKIP_INSTALL: YES
-    dependencies:
-      - sdk: Security.framework
-      - sdk: WidgetKit.framework
 schemes:
   MobileDive:
     build:

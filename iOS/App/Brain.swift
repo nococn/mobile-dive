@@ -6,7 +6,7 @@ enum Brain: String, CaseIterable, Sendable {
     /// speech service and a vision model of the owner's choice, both paid from
     /// their OpenRouter account. `phone` is a small model on this iPhone with
     /// Apple's own speech recognition. Nothing leaves the phone.
-    case skydive, mix, phone
+    case skydive, mix, phone, bridge
     private static let slot = "brain"
     static var chosen: Self {
         get { UserDefaults.standard.string(forKey: slot).flatMap(Self.init) ?? .skydive }
@@ -16,21 +16,29 @@ enum Brain: String, CaseIterable, Sendable {
     /// Mobile Dive takes the steps itself, instead of Skydive.
     var own: Bool { self != .skydive }
     /// What the app calls it in a sentence or on a button.
-    var name: String { own ? "Mobile Dive" : "Skydive" }
+    var name: String { self == .bridge ? "Pickle Bridge" : (own ? "Mobile Dive" : "Skydive") }
     /// What a call needs first: an account, or the model made ready.
     var account: String {
         switch self {
         case .skydive: "ChatGPT"
         case .mix: "OpenRouter"
         case .phone: "the AI on this iPhone"
+        case .bridge: "the bridge"
         }
     }
-    var missing: String { self == .phone ? "Get the AI ready" : "Connect \(account)" }
+    var missing: String {
+        switch self {
+        case .phone: "Get the AI ready"
+        case .bridge: "Set up the bridge"
+        default: "Connect \(account)"
+        }
+    }
     var title: String {
         switch self {
         case .skydive: "Skydive"
         case .mix: "OpenRouter"
         case .phone: "Local"
+        case .bridge: "Pickle Bridge"
         }
     }
 }

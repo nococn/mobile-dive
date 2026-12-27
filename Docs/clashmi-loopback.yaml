@@ -1,0 +1,35 @@
+# Clash Mi / Clash Meta (mihomo) — Free 10.7.0.1 Loopback-Only Profile
+#
+# Use with Mobile Dive Pickle Bridge (free SideStore build, DIVE_EXTERNAL_VPN)
+# and SideStore itself. No proxy server is used: all normal internet traffic
+# goes DIRECT, and only 10.7.0.1 is looped back to this iPhone so iOS accepts
+# local developer service connections (AX / HID / Pasteboard).
+#
+# Setup:
+# 1. Install "Clash Mi" (free) from the App Store.
+# 2. Import this YAML as a profile, activate it, and turn on the VPN/TUN toggle.
+# 3. Keep Wi-Fi connected, then start Mobile Dive.
+
+mode: direct
+log-level: warning
+allow-lan: false
+ipv6: false
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver:
+    - system
+
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+  loopback-address:
+    - 10.7.0.1
+
+rules:
+  - MATCH,DIRECT

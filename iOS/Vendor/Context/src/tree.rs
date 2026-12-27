@@ -42,9 +42,11 @@ pub mod attr {
 
     /// Mobile Dive: what a control is called and where to touch it. Never what
     /// is written in a field.
-    pub const NAMES: [i64; 6] = [
+    pub const NAMES: [i64; 7] = [
         CHILDREN as i64, NAVIGATION_ORDER as i64, FRAME as i64,
         LABEL as i64, TRAITS as i64, ACTIVATION_POINT as i64,
+        // Bridge patch: lets list() distinguish XCUIElementTypeSecureTextField (50).
+        AUTOMATION_TYPE as i64,
     ];
 
     /// Detect the presence of overlays without requesting notification text.

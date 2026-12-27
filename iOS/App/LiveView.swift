@@ -24,7 +24,7 @@ struct LiveView: View {
     @State private var micDenied = AVAudioApplication.shared.recordPermission == .denied
 
     private enum Panel: Identifiable {
-        case settings, help, options, router, mind
+        case settings, help, options, router, mind, bridge
         var id: Self { self }
     }
 
@@ -112,7 +112,7 @@ struct LiveView: View {
                             pendingCheck = false
                             model.dismissError()
                             completedSetup = true
-                        }, test: { showTest = true }, router: { sheet = .router }, more: { sheet = .options })
+                        }, test: { showTest = true }, router: { sheet = .router }, bridge: { sheet = .bridge }, more: { sheet = .options })
                 } else {
                     if idle, !interrupted { MakerPills().padding(.horizontal, 22).padding(.top, 8) }
                     // Without the room, the same page scrolls.
@@ -165,6 +165,7 @@ struct LiveView: View {
                         sheet = nil
                     }, connect: connectRouter, paste: pasteKey, close: { sheet = nil })
                 case .router: RouterPage(connect: connectRouter, paste: pasteKey, close: { sheet = nil })
+                case .bridge: BridgePage(onChanged: model.bridgeChanged) { sheet = nil; model.bridgeChanged() }
                 }
             }
         }
@@ -405,7 +406,11 @@ struct LiveView: View {
         } else if interrupted, let fault = model.fault, fault.fix == .pair {
             primary("Pair again", id: "repair", perform: setup.pair)
         } else if !model.signedIn {
-            primary(model.brain.missing, id: "connect") { if model.brain == .phone { sheet = .mind } else { model.signIn() } }
+            primary(model.brain.missing, id: "connect") {
+                if model.brain == .phone { sheet = .mind }
+                else if model.brain == .bridge { sheet = .bridge }
+                else { model.signIn() }
+            }
         } else if micDenied {
             primary("Open Settings", id: "microphone", perform: AppSettings.open)
         } else {
@@ -431,6 +436,7 @@ struct LiveView: View {
         case .skydive: "OpenAI sees your screen and hears you during a call."
         case .mix: "\(RouterSetup.saved.hands.maker) gets your screen and ElevenLabs your voice during a call."
         case .phone: "Your screen and voice stay on this iPhone."
+        case .bridge: "Pickle Bridge: 화면의 컨트롤 이름이 내 relay로 갑니다. 이름으로 부족할 때만 540px 사진이 한 장 갑니다."
         }
     }
     /// Only while the voice for spoken replies is on its way.
@@ -464,7 +470,11 @@ struct LiveView: View {
         else { return }
         switch action {
         // With the check done, the guide itself gets the AI ready.
-        case .signIn: if model.brain == .phone { if !model.readyForLogin { sheet = .mind } } else if model.brain.routed { sheet = .router } else { model.signIn() }
+        case .signIn:
+            if model.brain == .phone { if !model.readyForLogin { sheet = .mind } }
+            else if model.brain == .bridge { sheet = .bridge }
+            else if model.brain.routed { sheet = .router }
+            else { model.signIn() }
         case .router: model.signIn(.mix)
         case .pair: setup.pair()
         case .guide:

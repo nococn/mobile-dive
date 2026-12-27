@@ -15,6 +15,7 @@ struct YourAIPage: View {
                     Pick(title: "Local", note: "On this iPhone. Free and private, experimental", chosen: brain == .phone) { use(.phone) }.accessibilityIdentifier("ai.phone")
                 }
                 Pick(title: "OpenRouter", note: "Models you choose, experimental", chosen: brain == .mix) { use(.mix) }.accessibilityIdentifier("ai.mix")
+                Pick(title: "Pickle Bridge", note: "Remote agent through your own relay, experimental", chosen: brain == .bridge) { use(.bridge) }.accessibilityIdentifier("ai.bridge")
             }
             if brain == .mix { MixSections(setup: $setup) }
             if brain == .phone { MindSections() }

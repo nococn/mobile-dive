@@ -1,17 +1,62 @@
 import Foundation
+#if !DIVE_EXTERNAL_VPN
 @preconcurrency import NetworkExtension
+#endif
 
 /// The route from this phone back to itself. Never enumerate or modify another
 /// provider's settings. No connect-on-demand.
 ///
 /// iOS runs one VPN at a time, so starting ours replaces the owner's. When a
 /// VPN they already run returns 10.7.0.1 to this phone, use it as it is.
+/// Under `DIVE_EXTERNAL_VPN` (free Apple ID / SideStore builds without the
+/// NetworkExtension entitlement), only an external 10.7.0.1 loopback route
+/// (Clash Mi, sing-box, LocalDevVPN, StosVPN, or LAN router loopback) is used.
 @MainActor final class RecoveryTunnel {
     static let providerID=(Bundle.main.bundleIdentifier ?? "io.github.pallavag.skydive.live")+".route"
+#if !DIVE_EXTERNAL_VPN
     private var session:NETunnelProviderSession?
+#endif
     private(set) var shared=false
     /// Another VPN was up when ours started, so iOS has disconnected it.
     private(set) var displaced=false
+    enum Launch {case app, control(allowSwitch:Bool)}
+
+    /// After the picker is approved, test whether an existing VPN can carry
+    /// our connection while ScreenCaptureKit obtains its first samples. Never
+    /// switch profiles until both samples are available.
+    private var loopback: Task<Bool,Never>?
+    func checkExistingRoute() {
+#if DIVE_EXTERNAL_VPN
+        guard loopback == nil else {return}
+        loopback=Task {await LoopbackProbe.returns()}
+#else
+        guard loopback == nil, LoopbackProbe.hasVPN() else {return}
+        loopback=Task {await LoopbackProbe.returns()}
+#endif
+    }
+
+#if DIVE_EXTERNAL_VPN
+    func start(service:UInt16=FlightPort.usual,launch:Launch = .app) async throws {
+        shared=false
+        displaced=false
+        let returns:Bool
+        if let loopback {returns=await loopback.value}
+        else {returns=await LoopbackProbe.returns(timeout: 1200)}
+        self.loopback=nil
+        try Task.checkCancellation()
+        guard returns else {throw FlightFault.externalVPN}
+        shared=true
+    }
+    func requestStop() {}
+    func close() async -> Bool {
+        loopback?.cancel()
+        loopback=nil
+        shared=false
+        return true
+    }
+    func remove() async throws {}
+}
+#else
     private static func existing() async throws -> NETunnelProviderManager? {
         try await NETunnelProviderManager.loadAllFromPreferences().first {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == providerID
@@ -27,16 +72,6 @@ import Foundation
         }
         return idle(connection)
     }
-    enum Launch {case app, control(allowSwitch:Bool)}
-
-    /// After the picker is approved, test whether an existing VPN can carry
-    /// our connection while ScreenCaptureKit obtains its first samples. Never
-    /// switch profiles until both samples are available.
-    private var loopback: Task<Bool,Never>?
-    func checkExistingRoute() {
-        guard loopback == nil, LoopbackProbe.hasVPN() else {return}
-        loopback=Task {await LoopbackProbe.returns()}
-    }
 
     func start(service:UInt16=FlightPort.usual,launch:Launch = .app) async throws {
         // A previous stop may have completed while iOS had us suspended.
@@ -46,6 +81,20 @@ import Foundation
             session=nil
         }
         shared=false
+        // Probe an already-running external loopback VPN BEFORE touching NETunnelProviderManager.
+        if LoopbackProbe.hasVPN() {
+            let returns:Bool
+            if let loopback {returns=await loopback.value}
+            else {returns=await LoopbackProbe.returns()}
+            self.loopback=nil
+            if returns {
+                shared=true;displaced=false
+                return
+            }
+            displaced=true
+        } else {
+            displaced=false
+        }
         let manager:NETunnelProviderManager
         do {
             let current=try await Self.existing()
@@ -56,17 +105,6 @@ import Foundation
                 guard await Self.settle(old) else {throw FlightFault.vpnStop}
             }
             try Task.checkCancellation()
-            displaced=LoopbackProbe.hasVPN()
-            if displaced {
-                let returns:Bool
-                if let loopback {returns=await loopback.value}
-                else {returns=await LoopbackProbe.returns()}
-                self.loopback=nil
-                if returns {
-                    shared=true;displaced=false
-                    return
-                }
-            }
             try Task.checkCancellation()
             // A control may re-enable our previously approved profile when
             // the owner allows switching. Only the visible app can create it.
@@ -167,9 +205,16 @@ import Foundation
         try await current.removeFromPreferences()
     }
 }
+#endif
 
 #if DIVE_FLIGHT
 extension RecoveryTunnel {
+#if DIVE_EXTERNAL_VPN
+    var connected:Bool { shared }
+    func progress() async -> Int { shared ? -4 : -1 }
+    func follow(_ port:UInt16) async {}
+    func search(_ on:Bool) async {}
+#else
     var connected:Bool { shared || session?.status == .connected }
     /// An observation failure must never hold up cancelling or stopping the VPN.
     /// Every answer also renews the route, which ends by itself without its app.
@@ -205,8 +250,10 @@ extension RecoveryTunnel {
             }
         }
     }
+#endif
 }
 
+#if !DIVE_EXTERNAL_VPN
 @MainActor private final class FlightRouteReply {
     var completion:CheckedContinuation<Data?,Never>?
     init(_ completion:CheckedContinuation<Data?,Never>){self.completion=completion}
@@ -216,4 +263,5 @@ extension RecoveryTunnel {
         resume.resume(returning:packet)
     }
 }
+#endif
 #endif
