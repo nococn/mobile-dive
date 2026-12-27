@@ -41,3 +41,7 @@ waitlist*.json
 __pycache__/
 
 .taste-skill/
+
+# bridge-worker local only
+bridge-worker/.dev.vars
+bridge-worker/.wrangler/

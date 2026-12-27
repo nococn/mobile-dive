@@ -1,0 +1,17 @@
+# Mobile Dive ↔ Pickle bridge relay.
+# Cloudflare Workers Free + one SQLite-backed Durable Object (free plan: SQLite only).
+# No secret is stored here. Set the two token hashes as Worker secrets:
+#   npx wrangler secret put DEVICE_TOKEN_SHA256
+#   npx wrangler secret put AGENT_TOKEN_SHA256
+name = "mobile-dive-pickle-bridge"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SESSION"
+class_name = "BridgeSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BridgeSession"]
