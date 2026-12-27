@@ -17,7 +17,7 @@
  *     so they never need to be persisted for the cursors `after` to stay sane.
  *
  * State machine (single session):
- *   hello ──▶ active ──(state from device)──▶ stateMsg / agent waiters woken
+ *   hello ──▶ active ──(state from device: ack + any queued cmd)──▶ stateMsg / agent waiters woken
  *     ▲         │  ▲
  *     │         │  └─(agent command)─▶ command queue ─▶ device waiter woken
  *     │         ├──(guard state)──▶ halted (agent commands 423 E_HALTED)
@@ -269,7 +269,21 @@ export class BridgeSession {
       if (typeof cid === 'string' && cid) this.finishCommandWaiters(cid, stored, res as Record<string, unknown>);
     }
     if (this.halted) this.haltCommandWaiters(stored);
-    return json({ ok: true, ack: this.seq, stop: false });
+
+    // Piggyback: a command waiting in the queue rides back on the state ack. A phone whose
+    // screen keeps moving (or that is busy re-sending state) must never starve on
+    // /v1/device/next, so every accepted state hands it the next command directly.
+    // The state just stored is not a resync (`stateMsg` is set), so there is no resync here.
+    // Older apps ignore these two fields and still take the command from /next as before.
+    const ready = this.halted ? undefined : this.commands[0];
+    return json({
+      ok: true,
+      ack: this.seq,
+      seq: this.seq,
+      stop: false,
+      cmd: ready ?? null,
+      has_cmd: !!ready,
+    });
   }
 
   private async byeFromDevice(url: URL, now: number): Promise<Response> {

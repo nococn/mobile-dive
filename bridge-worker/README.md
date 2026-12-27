@@ -60,7 +60,7 @@ curl https://mobile-dive-pickle-bridge.<subdomain>.workers.dev/healthz
 | GET | `/healthz` | 없음 | `{ok,service,v}` |
 | POST | `/v1/device/hello` | 폰 | 세션 시작. `{v:1, dev:{…}, caps:{…}}` → `{sid, ttl_s, idle_s, poll_max_ms}` |
 | GET | `/v1/device/next?sid&after&wait` | 폰 | long-poll(≤20 s). `{cmd:{n,cid,tool,args}}` 또는 `{cmd:null}`·`{resync:true}`·`{stop:true}` |
-| POST | `/v1/device/state?sid` | 폰 | 화면 상태(트리/디프/이미지/가드) + 직전 명령 결과 `res`. ≤1.6 MB |
+| POST | `/v1/device/state?sid` | 폰 | 화면 상태(트리/디프/이미지/가드) + 직전 명령 결과 `res`. ≤1.6 MB. 응답 `{ok,ack,seq,stop,cmd,has_cmd}` — 대기 명령이 있으면 `cmd`로 함께 내려줌(piggyback) |
 | POST | `/v1/device/bye?sid` | 폰 | 세션 종료 알림 |
 | GET | `/v1/agent/state?after&wait` | 에이전트 | long-poll. 최신 상태(또는 `state:null`), `halted`, `guard`, `ttl_left_s` |
 | POST | `/v1/agent/command?wait=<sec>` | 에이전트 | `{tool,args}` → `{cid,n,queued}`. 가드 중 423, 세션 없음 409. `wait`는 0~25 s, 기본 0 |
@@ -87,6 +87,39 @@ curl https://mobile-dive-pickle-bridge.<subdomain>.workers.dev/healthz
 - 명령은 `state.res.cid === cid` 인 상태 메시지가 저장되는 순간 완료로 보고 큐에서 빠진다.
 - `completed:false` 면 명령이 아직 실행됐을 수 있다 — `GET /v1/agent/state?after=<seq>` 로 확인한다.
 - `wait>0` 요청이 붙잡혀 있는 동안 DO 는 유휴로 내려가지 않는다.
+
+### 상태 응답에 명령 동시 반환 (piggyback)
+
+`POST /v1/device/state`의 응답은 저장된 상태의 ack와 함께 **큐에 대기 중인 첫 명령**을
+`cmd`로 싣는다(없으면 `cmd: null, has_cmd: false`). 폰이 화면 변화(`ScreenMoved`)나 상태 재전송으로
+`GET /v1/device/next`에 들어가지 못해도 명령이 굶지 않게 하기 위해서다.
+
+```jsonc
+// 명령이 대기 중일 때
+{"ok":true,"ack":1798…,"seq":1798…,"stop":false,
+ "cmd":{"n":1798…,"cid":"c1798…","tool":"tap_id","args":{"id":"1a2b3c"},"at":1798…},"has_cmd":true}
+// 대기 명령 없음 (구버전 응답에 필드만 추가된 형태)
+{"ok":true,"ack":1798…,"seq":1798…,"stop":false,"cmd":null,"has_cmd":false}
+```
+
+- 명령은 그 `cid`의 `res`가 실린 상태가 올 때까지 큐에 남는다. `res`를 보낸 상태의 ack는 그 명령을
+  큐에서 빼고 **다음 대기 명령**을 바로 내려준다.
+- `m:"guard"`로 세션이 멈추면 큐가 비므로 piggyback 도 없다. 상태가 막 저장된 뒤의 응답이므로
+  `resync` 우선순위와는 충돌하지 않는다(상태가 없는 세션의 첫 `next`는 그대로 즉시 `resync`).
+- v2/v3 앱은 새 필드를 무시하고 이전처럼 `GET /next`로 명령을 가져간다(그 명령은 `res` 전까지
+  큐에 있으므로 중복 실행 없음). v4 앱은 `cmd`가 있으면 `next` 없이 바로 실행한다.
+
+### 선택 필드 `dbg` — 민감 정보 없는 진단 숫자
+
+각 상태 메시지에 폰이 고정 카운터만 붙인다(화면 텍스트·라벨·명령 인자·토큰 없음).
+
+```jsonc
+"dbg":{"net":0,"state-retry":0,"perform-timeout":0,"resync":0,"moved":2,"guard":0,
+       "piggy":1,"last_dseq":4,"last_tool":"tap_id","last_ok":1}
+```
+
+`moved`는 `ScreenMoved`로 중단된 poll 수, `piggy`는 상태 ack로 받은 명령 수,
+`last_ok`는 최근 도구 결과(-1 없음, 0 실패, 1 성공).
 
 ### `resync` — 상태를 잃은 DO 의 복구
 
@@ -116,6 +149,7 @@ DO 메모리(명령 큐·최신 상태)는 유휴 재기동 때 사라진다. �
 ```
 
 - 노드: `[id, label, role, left, top, wide, tall]` (화면 대비 1/1000 정수). role `b` 버튼/링크/필드, `s` 스위치(+`0|1`), `c` 선택됨, `<` 뒤로, `t` 텍스트. 터치점이 프레임 중앙에서 30‰ 넘게 벗어나면 끝에 `[x,y]`를 덧붙인다.
+- 선택 필드 `dbg`(v4 앱): 민감 정보 없는 진단 카운터. 아래 「선택 필드 `dbg`」 참고.
 - `seq`는 릴레이가 붙이는 전역 단조 번호(밀리초). `dseq`는 폰 자체 번호.
 - `part:1`은 iOS가 이름을 다 읽지 못했다는 표시, `rot:1`은 화면 방향 불일치.
 - `say`는 폰에서 사장이 직접 쓴 답장(에이전트에게 전달).

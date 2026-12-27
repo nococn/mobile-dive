@@ -41,7 +41,7 @@ def call(method, path, token=None, body=None, timeout=30):
 
 
 st, h = call('GET', '/healthz')
-check('healthz v2', st == 200 and h.get('v') == 2, str(h))
+check('healthz v3', st == 200 and h.get('v') == 3, str(h))
 check('agent token refused on device path', call('POST', '/v1/device/hello', AG, {'v': 1})[0] == 401)
 check('device token refused on agent path', call('GET', '/v1/agent/state?wait=0', DEV)[0] == 401)
 check('missing token refused', call('GET', '/v1/agent/state?wait=0')[0] == 401)
@@ -68,6 +68,23 @@ check('command?wait=0 legacy reply', st == 200 and set(c.keys()) == {'ok', 'cid'
 st, g = call('GET', f'/v1/device/next?sid={sid}&after=0&wait=20000', DEV)
 check('device takes the command', st == 200 and g['cmd']['cid'] == c['cid'] and g['cmd']['tool'] == 'observe', str(g)[:120])
 call('POST', f'/v1/device/state?sid={sid}', DEV, {**tree, 'seq': 2, 'res': {'cid': c['cid'], 'ok': True, 'ms': 0, 'note': 'state follows'}})
+
+# piggyback: a command queued while the phone only posts state rides back on the state ack
+st, c2 = call('POST', '/v1/agent/command', AG, {'tool': 'tap_id', 'args': {'id': '1a2b3c'}})
+check('command queued for piggyback', st == 200 and c2.get('queued') == 1, str(c2))
+st, ack = call('POST', f'/v1/device/state?sid={sid}', DEV, {**tree, 'seq': 2})
+check('state ack piggybacks the queued command',
+      st == 200 and ack.get('has_cmd') is True and ack.get('cmd', {}).get('cid') == c2['cid']
+      and ack.get('cmd', {}).get('tool') == 'tap_id' and ack.get('ok') is True and ack.get('stop') is False,
+      str(ack)[:200])
+st, a = call('GET', '/v1/agent/state?wait=0', AG)
+check('piggybacked command stays queued until its res', a.get('queued') == 1, str(a)[:160])
+st, ack2 = call('POST', f'/v1/device/state?sid={sid}', DEV,
+                {**tree, 'seq': 3, 'res': {'cid': c2['cid'], 'ok': True, 'ms': 210, 'note': 'tapped'}})
+check('res for the piggybacked command leaves nothing to piggyback',
+      st == 200 and ack2.get('has_cmd') is False and ack2.get('cmd') is None, str(ack2)[:200])
+st, a = call('GET', '/v1/agent/state?wait=0', AG)
+check('queue empty after the piggyback res', a.get('queued') == 0, str(a)[:160])
 
 # one round trip: command?wait=5 held while the phone picks it up and posts res + new tree
 box = {}

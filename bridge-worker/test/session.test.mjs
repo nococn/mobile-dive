@@ -330,4 +330,87 @@ await test('no session → 409, halted → 423, unknown tool → 400 still hold 
   assert.equal(halted.status, 423);
 });
 
+await test('state ack carries no command when the queue is empty (old apps keep working)', async () => {
+  const { session } = await boot();
+  const h = await hello(session);
+  const ack = await state(session, h.sid, tree(1));
+  assert.equal(ack.ok, true);
+  assert.equal(ack.stop, false);
+  assert.equal(ack.cmd, null);
+  assert.equal(ack.has_cmd, false);
+  assert.equal(typeof ack.ack, 'number');
+});
+
+await test('state ack piggybacks the queued command; one state can finish cmd A and hand over cmd B', async () => {
+  const { session } = await boot();
+  const h = await hello(session);
+  await state(session, h.sid, tree(1));
+
+  // A command waits in the queue while the phone is re-sending state (never reached /next).
+  const a = await command(session, { tool: 'tap_id', args: { id: '1a2b3c' } });
+  const b = await command(session, { tool: 'observe', args: { mode: 'tree' } });
+  assert.equal(a.queued, 1);
+  assert.equal(b.queued, 2);
+
+  // The state ack hands the first queued command back; the command stays queued until its res.
+  const ack1 = await state(session, h.sid, tree(2));
+  assert.equal(ack1.ok, true);
+  assert.equal(ack1.has_cmd, true);
+  assert.equal(ack1.cmd.cid, a.cid);
+  assert.equal(ack1.cmd.tool, 'tap_id');
+  const s1 = await agentState(session);
+  assert.equal(s1.queued, 2);
+
+  // The state carrying res for A ends A and piggybacks B in the same reply.
+  const ack2 = await state(session, h.sid, { ...tree(3), res: { cid: a.cid, ok: true, ms: 120, note: 'tapped' } });
+  assert.equal(ack2.has_cmd, true);
+  assert.equal(ack2.cmd.cid, b.cid);
+  assert.equal(ack2.cmd.tool, 'observe');
+  const s2 = await agentState(session);
+  assert.equal(s2.queued, 1);
+
+  // Finishing B leaves nothing to piggyback.
+  const ack3 = await state(session, h.sid, { ...tree(4), res: { cid: b.cid, ok: true, ms: 0, note: 'state follows' } });
+  assert.equal(ack3.has_cmd, false);
+  assert.equal(ack3.cmd, null);
+  const s3 = await agentState(session);
+  assert.equal(s3.queued, 0);
+});
+
+await test('piggyback is silent when the guard halts the session', async () => {
+  const { session } = await boot();
+  const h = await hello(session);
+  await state(session, h.sid, tree(1));
+  await command(session, { tool: 'tap_id', args: { id: '1a2b3c' } });
+  // A guard state halts the session and clears the queue: nothing rides on its ack.
+  const g = await state(session, h.sid, { v: 1, seq: 9, view: 1, m: 'guard', guard: { code: 'payment_word' } });
+  assert.equal(g.has_cmd, false);
+  assert.equal(g.cmd, null);
+  const s = await agentState(session);
+  assert.equal(s.halted, true);
+  assert.equal(s.queued, 0);
+});
+
+await test('after a DO restart the state that restores the tree piggybacks a new command', async () => {
+  const first = await boot();
+  const h = await hello(first.session);
+  await state(first.session, h.sid, tree(1));
+  const second = await boot(first.store);
+
+  // The restarted object has no state yet: resync first, no command on the poll.
+  const r0 = await next(second.session, h.sid, 0, 20000);
+  assert.equal(r0.resync, true);
+  assert.equal(r0.cmd, null);
+
+  const c = await command(second.session, { tool: 'tap_id', args: { id: '1a2b3c' } });
+  assert.equal(c.queued, 1);
+  // The phone answers the resync with a full tree: the ack hands over the command right away.
+  const ack = await state(second.session, h.sid, tree(2));
+  assert.equal(ack.has_cmd, true);
+  assert.equal(ack.cmd.cid, c.cid);
+  // A second state without res does not finish it (still queued).
+  const a = await agentState(second.session);
+  assert.equal(a.queued, 1);
+});
+
 console.log(`\n${passed} tests passed`);

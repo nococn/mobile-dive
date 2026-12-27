@@ -27,7 +27,8 @@ export interface Env {
   AGENT_TOKEN_SHA256: string;
 }
 
-const VERSION = 2;
+// 3: state ack piggybacks a queued command (`cmd`, `has_cmd`); older apps ignore the fields.
+const VERSION = 3;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
