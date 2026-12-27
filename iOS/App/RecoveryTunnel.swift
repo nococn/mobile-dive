@@ -55,7 +55,6 @@ import Foundation
         return true
     }
     func remove() async throws {}
-}
 #else
     private static func existing() async throws -> NETunnelProviderManager? {
         try await NETunnelProviderManager.loadAllFromPreferences().first {
@@ -204,8 +203,8 @@ import Foundation
         }
         try await current.removeFromPreferences()
     }
-}
 #endif
+}
 
 #if DIVE_FLIGHT
 extension RecoveryTunnel {
