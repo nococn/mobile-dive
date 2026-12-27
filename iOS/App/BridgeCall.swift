@@ -272,7 +272,8 @@ import UIKit
                                             hideKeyboardKeys: limits.hideKeyboardKeys,
                                             omitSecure: guardOn)
         let image = capture?.latestFrame
-        let treeUsable = namesNow?.ok == true && !(namesNow?.items ?? []).isEmpty
+        let builtCount = namesNow.map { $0.ok ? CompactTreeSerializer.build($0, options).nodes.count : 0 } ?? 0
+        let treeUsable = builtCount > 0
         let wantsImage = mode == "image" || (!treeUsable && limits.autoImage)
         var message: [String: Any]
 
@@ -536,9 +537,6 @@ import UIKit
     }
 
     private func tap(_ item: ControlNames.Item) async -> (ok: Bool, note: String) {
-        guard item.touched || item.on != nil || item.back == true || item.chosen == true else {
-            return (false, "That node isn’t a control that can be tapped.")
-        }
         return await deliver(.tap(item.x, item.y)) ? (true, "tapped") : (false, "The tap didn’t arrive.")
     }
 

@@ -71,7 +71,8 @@ async fn names(state:&mut State,budget:Duration)->Status<String> {
 /// of the screen. No values, so nothing that was typed. Only of a switch, whether it is on.
 async fn list(ax:&Ax,front:ObjectRef,budget:Duration)->Status<String> {
     const TOUCHED:u64=trait_bit::BUTTON|trait_bit::LINK|trait_bit::KEYBOARD_KEY|trait_bit::SEARCH_FIELD|trait_bit::ADJUSTABLE|trait_bit::TEXT_FIELD|trait_bit::EXPANDS|trait_bit::SWITCH;
-    /// XCUITest's XCUIElementTypeSecureTextField (0=Any, 9=Button, 42=Link, 49=TextField, 50=SecureTextField).
+    /// XCUITest's XCUIElementTypeIcon (37) and XCUIElementTypeSecureTextField (50).
+    const ICON_TYPE:i64=37;
     const SECURE_TYPE:i64=50;
     let start=Instant::now();
     let (all,cut)=ax.walk_names(front,240,budget,trait_bit::KEYBOARD_KEY).await.map_err(|_|"elements")?;
@@ -94,11 +95,12 @@ async fn list(ax:&Ax,front:ObjectRef,budget:Duration)->Status<String> {
             on=match ax.switch_on(switch,left).await {Some(true)=>r#","on":true"#,Some(false)=>r#","on":false"#,None=>""};
         }
         // Two flags the bridge needs: an on-screen keyboard key (left out of the
-        // bridge tree; text is pasted) and a secure text field (always a hard stop).
+        // bridge tree; text is pasted) and a secure text field (optional hard stop).
         let key=if e.traits&trait_bit::KEYBOARD_KEY!=0 {r#","key":true"#} else {""};
         let secure=if e.xc_type==SECURE_TYPE {r#","secure":true"#} else {""};
+        let touched=(e.traits&TOUCHED!=0) || e.xc_type==ICON_TYPE;
         items.push(format!(r#"{{"label":{},"x":{:.4},"y":{:.4},"left":{:.4},"top":{:.4},"wide":{:.4},"tall":{:.4},"touched":{},"chosen":{},"back":{}{on}{key}{secure}}}"#,
-            quoted(&e.label),tx/wide,ty/tall,x/wide,y/tall,w/wide,h/tall,e.traits&TOUCHED!=0,e.traits&trait_bit::SELECTED!=0,e.traits&trait_bit::BACK!=0));
+            quoted(&e.label),tx/wide,ty/tall,x/wide,y/tall,w/wide,h/tall,touched,e.traits&trait_bit::SELECTED!=0,e.traits&trait_bit::BACK!=0));
     }
     Ok(format!(r#"{{"ok":true,"whole":{},"upright":{},"items":[{}]}}"#,cut.is_none(),tall>=wide,items.join(",")))
 }

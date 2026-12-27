@@ -123,6 +123,11 @@ struct CompactTreeSerializer {
             nodes.append(row.node); map[row.node.id] = row.item
             if nodes.count >= o.maxNodes { break }
         }
+        if nodes.isEmpty, o.interactiveOnly, !(names.items ?? []).isEmpty {
+            var relaxed = o
+            relaxed.interactiveOnly = false
+            return build(names, relaxed)
+        }
         return (nodes, map)
     }
 
