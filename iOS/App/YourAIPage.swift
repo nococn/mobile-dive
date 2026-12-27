@@ -19,8 +19,34 @@ struct YourAIPage: View {
             }
             if brain == .mix { MixSections(setup: $setup) }
             if brain == .phone { MindSections() }
+            if brain == .bridge { BridgeSections() }
         }
         .onChange(of: setup) { _, next in RouterSetup.saved = next }
+    }
+}
+
+private struct BridgeSections: View {
+    @State private var guardEnabled = BridgeLimits.saved.guardEnabled
+    @State private var showSetup = false
+    var body: some View {
+        FlightSection(footer: "Off by default. Turn on to pause automatically on payment, finance or sign-in screens.") {
+            Toggle(isOn: $guardEnabled) {
+                FlightRow(title: "Hard stops", note: "Auto-pause on sensitive screens", icon: "hand.raised")
+            }
+            .padding(.trailing, 14)
+            .onChange(of: guardEnabled) { _, on in
+                var next = BridgeLimits.saved
+                next.guardEnabled = on
+                BridgeLimits.saved = next
+            }
+            Button { showSetup = true } label: {
+                FlightRow(title: "Relay & device token", note: BridgeVault.configured ? "Configured" : "Not set up", icon: "network") { RowArrow() }
+            }
+            .buttonStyle(RowButton())
+        }
+        .sheet(isPresented: $showSetup) {
+            BridgePage { showSetup = false }
+        }
     }
 }
 

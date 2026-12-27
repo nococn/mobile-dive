@@ -12,6 +12,7 @@ struct BridgePage: View {
     @State private var trouble: String?
     @State private var saving = false
     @State private var saved = BridgeVault.configured
+    @State private var guardEnabled = BridgeLimits.saved.guardEnabled
 
     var body: some View {
         FlightPage(title: "Pickle Bridge", id: "bridge.done", close: close) {
@@ -30,7 +31,16 @@ struct BridgePage: View {
                     .accessibilityIdentifier("bridge.token")
             }
             FlightSection(footer: LocalizedStringKey(SecurityGuard.privacyAdvice.joined(separator: "\n"))) {
-                FlightRow(title: "Hard stops", note: "Payment, sign-in and identity screens stop and wait for you on this phone.", icon: "hand.raised")
+                Toggle(isOn: $guardEnabled) {
+                    FlightRow(title: "Hard stops", note: "Auto-pause on payment, finance or sign-in screens.", icon: "hand.raised")
+                }
+                .padding(.trailing, 14)
+                .onChange(of: guardEnabled) { _, on in
+                    var next = BridgeLimits.saved
+                    next.guardEnabled = on
+                    BridgeLimits.saved = next
+                }
+                .accessibilityIdentifier("bridge.guard")
                 FlightRow(title: "Session", note: "Ends after 30 minutes, or after 2 minutes without a command.", icon: "timer")
                 FlightRow(title: "Paste", note: "Korean and long text go in by the phone’s pasteboard in one step.", icon: "doc.on.clipboard")
             }

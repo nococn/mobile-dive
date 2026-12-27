@@ -21,11 +21,12 @@ struct CompactTreeSerializer {
         var labelCap = 48
         var interactiveOnly = true
         var hideKeyboardKeys = true
+        var omitSecure = false
         var quantize = 1000.0
 
         static let standard = Options()
         /// Every labelled node and longer labels: asked for only when needed.
-        static let detail = Options(maxNodes: 80, labelCap: 80, interactiveOnly: false, hideKeyboardKeys: true)
+        static let detail = Options(maxNodes: 80, labelCap: 80, interactiveOnly: false, hideKeyboardKeys: true, omitSecure: false)
     }
 
     struct Node: Equatable {
@@ -95,8 +96,8 @@ struct CompactTreeSerializer {
     static func build(_ names: ControlNames, _ o: Options) -> (nodes: [Node], items: [String: ControlNames.Item]) {
         var rows = [(key: (Int, Int, Int), node: Node, item: ControlNames.Item)]()
         for item in names.items ?? [] {
-            // A secure field is never described, not even its label.
-            if item.secure == true { continue }
+            // Only omit secure fields when hard-stop guard is enabled.
+            if o.omitSecure, item.secure == true { continue }
             if o.hideKeyboardKeys, item.key == true { continue }
             if o.interactiveOnly, !(item.touched || item.chosen == true || item.back == true || item.on != nil) { continue }
             guard [item.x, item.y, item.left, item.top, item.wide, item.tall].allSatisfy({ $0.isFinite }) else { continue }

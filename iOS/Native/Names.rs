@@ -28,16 +28,90 @@ fn listed(entries: Vec<Value>) -> Vec<Named> {
     }
     all
 }
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase()
+}
+fn korean_aliases(wanted: &str) -> &'static [&'static str] {
+    match wanted {
+        "카카오톡" | "카톡" | "kakaotalk" => &["com.iwilab.kakaotalk", "kakaotalk", "카카오톡"],
+        "계산기" | "calculator" => &["com.apple.calculator", "calculator", "계산기"],
+        "설정" | "settings" => &["com.apple.preferences", "settings", "설정"],
+        "사파리" | "safari" => &["com.apple.mobilesafari", "safari", "사파리"],
+        "메모" | "notes" => &["com.apple.mobilenotes", "notes", "메모"],
+        "메시지" | "문자" | "messages" => &["com.apple.mobilesms", "messages", "메시지"],
+        "전화" | "phone" => &["com.apple.mobilephone", "phone", "전화"],
+        "카메라" | "camera" => &["com.apple.camera", "camera", "카메라"],
+        "사진" | "앨범" | "photos" => &["com.apple.mobileslideshow", "photos", "사진"],
+        "캘린더" | "달력" | "calendar" => &["com.apple.mobilecal", "calendar", "캘린더"],
+        "지도" | "애플지도" | "maps" => &["com.apple.maps", "maps", "지도"],
+        "메일" | "mail" => &["com.apple.mobilemail", "mail", "메일"],
+        "시계" | "알람" | "타이머" | "clock" => &["com.apple.mobiletimer", "clock", "시계"],
+        "날씨" | "weather" => &["com.apple.weather", "weather", "날씨"],
+        "연락처" | "contacts" => &["com.apple.mobileaddressbook", "contacts", "연락처"],
+        "미리알림" | "미리 알림" | "reminders" => &["com.apple.reminders", "reminders", "미리 알림"],
+        "앱스토어" | "앱 스토어" | "app store" | "appstore" => &["com.apple.appstore", "app store", "앱 스토어"],
+        "파일" | "files" => &["com.apple.documentsapp", "files", "파일"],
+        "단축어" | "shortcuts" => &["com.apple.shortcuts", "shortcuts", "단축어"],
+        "건강" | "health" => &["com.apple.health", "health", "건강"],
+        "지갑" | "월렛" | "wallet" => &["com.apple.passbook", "wallet", "지갑"],
+        "네이버" | "naver" => &["com.nhncorp.naversearch", "naver", "네이버"],
+        "네이버지도" | "네이버 지도" | "naver map" | "navermap" => &["com.nhncorp.navermap", "naver map", "네이버 지도"],
+        "네이버페이" | "네이버 페이" | "naver pay" => &["com.naverfin.payapp", "naver pay", "네이버페이"],
+        "토스" | "toss" => &["viva.republica.toss", "toss", "토스"],
+        "유튜브" | "youtube" => &["com.google.ios.youtube", "youtube", "유튜브"],
+        "유튜브뮤직" | "유튜브 뮤직" | "youtube music" => &["com.google.ios.youtubemusic", "youtube music"],
+        "크롬" | "chrome" => &["com.google.chrome.ios", "chrome", "크롬"],
+        "인스타그램" | "인스타" | "instagram" => &["com.burbn.instagram", "instagram", "인스타그램"],
+        "당근" | "당근마켓" | "karrot" => &["com.towneers.www", "당근", "당근마켓", "karrot"],
+        "쿠팡" | "coupang" => &["com.coupang.coupang", "coupang", "쿠팡"],
+        "쿠팡이츠" | "쿠팡 이츠" => &["com.coupang.mobile.eats", "쿠팡이츠"],
+        "배달의민족" | "배민" | "baemin" => &["com.woowahan.baemin", "배달의민족", "baemin"],
+        "카카오맵" | "kakaomap" => &["net.daum.map", "kakaomap", "카카오맵"],
+        "카카오페이" | "kakaopay" => &["com.kakaopay.app", "kakaopay", "카카오페이"],
+        "카카오t" | "카카오 t" | "카카오택시" => &["com.kakao.taxi", "kakao t", "카카오 t"],
+        "카카오뱅크" | "카뱅" | "kakaobank" => &["com.kakaobank.channel", "카카오뱅크", "kakaobank"],
+        "스포티파이" | "spotify" => &["com.spotify.client", "spotify"],
+        "슬랙" | "slack" => &["com.tinyspeck.chatlyio", "slack"],
+        "텔레그램" | "telegram" => &["ph.telegra.telegraph", "telegram", "텔레그램"],
+        "디스코드" | "discord" => &["com.hammerandchisel.discord", "discord"],
+        "챗지피티" | "chatgpt" => &["com.openai.chat", "chatgpt"],
+        "클로드" | "claude" => &["com.anthropic.claude", "claude"],
+        "제미나이" | "gemini" => &["com.google.gemini", "gemini"],
+        _ => &[],
+    }
+}
 fn resolve(apps: &[Named], requested: &str) -> Option<String> {
     let wanted = normalized(requested);
     if wanted.is_empty() || wanted.len()>240 {return None}
+    // 1. Exact normalized display name match.
     let mut found = None;
     for (label,id,_) in apps {
         if *label!=wanted {continue}
         if found.is_some_and(|name: &String| name!=id) {return None}
         found=Some(id);
     }
-    found.cloned()
+    if let Some(id) = found {return Some(id.clone())}
+    // 2. Direct bundle identifier match (case-insensitive).
+    if let Some((_,id,_)) = apps.iter().find(|(_,id,_)| id.eq_ignore_ascii_case(&wanted)) {
+        return Some(id.clone());
+    }
+    // 3. Built-in Korean <-> English / bundle ID aliases.
+    let wanted_compact = compact(&wanted);
+    let aliases = korean_aliases(&wanted);
+    let aliases = if aliases.is_empty() { korean_aliases(&wanted_compact) } else { aliases };
+    for alias in aliases {
+        if let Some((_,id,_)) = apps.iter().find(|(label,id,_)| id.eq_ignore_ascii_case(alias) || label == alias) {
+            return Some(id.clone());
+        }
+    }
+    // 4. Space-insensitive unique display name match.
+    let mut loose = None;
+    for (label,id,_) in apps {
+        if compact(label) != wanted_compact {continue}
+        if loose.is_some_and(|name: &String| name!=id) {return None}
+        loose=Some(id);
+    }
+    loose.cloned()
 }
 /// What a running program belongs to.
 #[derive(Debug, PartialEq)]

@@ -237,24 +237,27 @@ import UIKit
         let namesNow = await controls?()
         names = namesNow
 
-        // Hard stop first: before anything about this screen is described.
-        // Scoped to (view, code, screenHash), so navigating inside the same app re-checks.
-        let verdict = guardRail.inspect(app: appNow, names: namesNow)
-        let screenHash = CompactTreeSerializer.screenDigest(app: appNow, names: namesNow)
-        if verdict.action == .stop, !isScreenAllowed(verdict, hash: screenHash) {
-            counters["guard", default: 0] += 1
-            var guardBody: [String: Any] = [
-                "v": 1, "seq": nextSeq(), "view": view, "m": "guard",
-                "guard": ["code": verdict.code],
-            ]
-            if let result = pendingResult { guardBody["res"] = result; pendingResult = nil }
-            let guardReply = await post("v1/device/state", body: guardBody)
-            if guardReply["stop"] as? Bool == true { return false }
-            lastSentChange = stamp
-            let allowed = await consent("\(verdict.why) 이 화면에서 계속 허용할까요?")
-            guard allowed else { return false }
-            allowedScreen = (view: view, code: verdict.code, hash: screenHash)
-            pendingMode = "tree"
+        let guardOn = BridgeLimits.saved.guardEnabled
+        if guardOn {
+            // Hard stop first: before anything about this screen is described.
+            // Scoped to (view, code, screenHash), so navigating inside the same app re-checks.
+            let verdict = guardRail.inspect(app: appNow, names: namesNow)
+            let screenHash = CompactTreeSerializer.screenDigest(app: appNow, names: namesNow)
+            if verdict.action == .stop, !isScreenAllowed(verdict, hash: screenHash) {
+                counters["guard", default: 0] += 1
+                var guardBody: [String: Any] = [
+                    "v": 1, "seq": nextSeq(), "view": view, "m": "guard",
+                    "guard": ["code": verdict.code],
+                ]
+                if let result = pendingResult { guardBody["res"] = result; pendingResult = nil }
+                let guardReply = await post("v1/device/state", body: guardBody)
+                if guardReply["stop"] as? Bool == true { return false }
+                lastSentChange = stamp
+                let allowed = await consent("\(verdict.why) 이 화면에서 계속 허용할까요?")
+                guard allowed else { return false }
+                allowedScreen = (view: view, code: verdict.code, hash: screenHash)
+                pendingMode = "tree"
+            }
         }
 
         let mode = pendingMode
@@ -262,10 +265,12 @@ import UIKit
         let crop = pendingCrop
         pendingCrop = nil
         let options: CompactTreeSerializer.Options = mode == "detail"
-            ? .detail
+            ? CompactTreeSerializer.Options(maxNodes: 80, labelCap: 80, interactiveOnly: false,
+                                            hideKeyboardKeys: true, omitSecure: guardOn)
             : CompactTreeSerializer.Options(maxNodes: limits.maxNodes, labelCap: 48,
                                             interactiveOnly: limits.interactiveOnly,
-                                            hideKeyboardKeys: limits.hideKeyboardKeys)
+                                            hideKeyboardKeys: limits.hideKeyboardKeys,
+                                            omitSecure: guardOn)
         let image = capture?.latestFrame
         let treeUsable = namesNow?.ok == true && !(namesNow?.items ?? []).isEmpty
         let wantsImage = mode == "image" || (!treeUsable && limits.autoImage)
@@ -377,11 +382,15 @@ import UIKit
             active = false
             result = (true, "session ended by the agent")
         } else {
-            let appNow = await currentApp()
-            let verdict = guardRail.inspect(app: appNow, names: names)
-            let screenHash = CompactTreeSerializer.screenDigest(app: appNow, names: names)
-            if verdict.action == .stop, !isScreenAllowed(verdict, hash: screenHash) {
-                result = (false, "guard: this screen is stopped until the owner allows it.")
+            if BridgeLimits.saved.guardEnabled {
+                let appNow = await currentApp()
+                let verdict = guardRail.inspect(app: appNow, names: names)
+                let screenHash = CompactTreeSerializer.screenDigest(app: appNow, names: names)
+                if verdict.action == .stop, !isScreenAllowed(verdict, hash: screenHash) {
+                    result = (false, "guard: this screen is stopped until the owner allows it.")
+                } else {
+                    result = await apply(tool, args)
+                }
             } else {
                 result = await apply(tool, args)
             }
@@ -395,6 +404,16 @@ import UIKit
         counters[tool.isEmpty ? "other" : tool, default: 0] += 1
         onStep?(result.ok ? .success : .failed)
         lastActivity = now
+    }
+
+    private func pasteWiring() -> KoreanPasteHelper.Wiring {
+        KoreanPasteHelper.Wiring(
+            pasteNative: { [weak self] text in await self?.deliverPaste(text) ?? false },
+            setPasteboard: { [weak self] text in await self?.setPasteboard?(text) ?? false },
+            perform: { [weak self] gesture in (try? await self?.perform?(gesture)) == true },
+            controls: { [weak self] in await self?.controls?() },
+            movedSince: { [weak self] since in (self?.changedAt ?? 0) > since },
+            now: { [weak self] in self?.now ?? 0 })
     }
 
     private func apply(_ tool: String, _ args: [String: Any]) async -> (ok: Bool, note: String) {
@@ -419,32 +438,58 @@ import UIKit
                 return (false, "No single control has that name.")
             }
             return await tap(item)
+        case "open_app":
+            let rawName = (args["name"] as? String ?? args["app"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawName.isEmpty else { return (false, "Give the app's name as it is on the Home Screen.") }
+            if let page = WebPlace.address(rawName) {
+                return await deliver(.page(page)) ? (true, "opened page") : (false, "The page didn’t open.")
+            }
+            let beforeApp = await currentApp()
+            let beforeChange = changedAt
+            let nativeOK = await deliver(.open(rawName))
+            if nativeOK {
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    let afterApp = await currentApp()
+                    if changedAt > beforeChange || (!afterApp.isEmpty && afterApp != beforeApp) {
+                        return (true, "opened \(rawName)")
+                    }
+                }
+            }
+            // Fallback: Spotlight search + Korean paste + Return opens localized Korean
+            // apps and already-suspended apps when CoreDevice launchApplication stays behind.
+            if await deliver(.spotlight) {
+                try? await Task.sleep(for: .milliseconds(450))
+                let pasted = await KoreanPasteHelper.enter(rawName, submit: true, field: nil, wiring: pasteWiring())
+                if pasted.ok {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    return (true, "opened \(rawName) via spotlight")
+                }
+            }
+            return nativeOK
+                ? (false, "open_app sent for \(rawName) but foreground stayed on \(beforeApp)")
+                : (false, "Could not open \(rawName).")
         case "paste":
             let text = args["text"] as? String ?? ""
-            let textVerdict = guardRail.inspectText(text)
-            if textVerdict.action == .stop {
-                guard await guardTripText(textVerdict) else {
-                    return (false, "refused by the hard stop (\(textVerdict.code)); the owner said no")
+            if BridgeLimits.saved.guardEnabled {
+                let textVerdict = guardRail.inspectText(text)
+                if textVerdict.action == .stop {
+                    guard await guardTripText(textVerdict) else {
+                        return (false, "refused by the hard stop (\(textVerdict.code)); the owner said no")
+                    }
                 }
             }
             var field: ControlNames.Item?
             if let id = args["field"] as? String { field = serializer.item(id) }
-            let wiring = KoreanPasteHelper.Wiring(
-                pasteNative: { [weak self] text in await self?.deliverPaste(text) ?? false },
-                setPasteboard: { [weak self] text in await self?.setPasteboard?(text) ?? false },
-                perform: { [weak self] gesture in (try? await self?.perform?(gesture)) == true },
-                controls: { [weak self] in await self?.controls?() },
-                movedSince: { [weak self] since in (self?.changedAt ?? 0) > since },
-                now: { [weak self] in self?.now ?? 0 })
             let outcome = await KoreanPasteHelper.enter(text, submit: (args["submit"] as? Bool) == true,
-                                                        field: field, wiring: wiring)
+                                                        field: field, wiring: pasteWiring())
             if outcome.ok { counters["paste", default: 0] += 1 }
             return (outcome.ok, outcome.note)
         case "macro":
             return await macro(args["steps"] as? [[String: Any]] ?? [])
         default:
-            // Enforce the same text guard on type_text as on paste.
-            if tool == "type_text", let text = args["text"] as? String {
+            // Enforce the same text guard on type_text as on paste when hard stops are enabled.
+            if BridgeLimits.saved.guardEnabled, tool == "type_text", let text = args["text"] as? String {
                 let textVerdict = guardRail.inspectText(text)
                 if textVerdict.action == .stop {
                     guard await guardTripText(textVerdict) else {
@@ -510,7 +555,7 @@ import UIKit
     }
 
     /// Up to 20 steps run on the phone without a relay round trip each time.
-    /// Every interactive step checks SecurityGuard so open_app → tap cannot bypass it.
+    /// When Hard stops are enabled, every interactive step checks SecurityGuard.
     private func macro(_ steps: [[String: Any]]) async -> (ok: Bool, note: String) {
         guard !steps.isEmpty, steps.count <= 20 else { return (false, "A macro has 1 to 20 steps.") }
         var ran = 0
@@ -518,7 +563,7 @@ import UIKit
             let tool = step["tool"] as? String ?? ""
             let args = step["args"] as? [String: Any] ?? [:]
             if tool == "observe" { continue }
-            if !["wait", "reply", "ignore", "end"].contains(tool) {
+            if BridgeLimits.saved.guardEnabled, !["wait", "reply", "ignore", "end"].contains(tool) {
                 let appNow = await currentApp()
                 let namesNow = await controls?()
                 names = namesNow

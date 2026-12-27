@@ -32,6 +32,26 @@ struct BridgeLimits: Codable, Equatable, Sendable {
     var maxNodes: Int = 40
     /// Send a picture by itself when the tree would be empty (canvas, game, …).
     var autoImage: Bool = true
+    /// Optional hard-stop guard (payment/finance/auth auto-halt). Default off so
+    /// the owner can delegate freely and stop manually on the phone anytime.
+    var guardEnabled: Bool = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Self()
+        hardTTL = try c.decodeIfPresent(Double.self, forKey: .hardTTL) ?? d.hardTTL
+        idleTTL = try c.decodeIfPresent(Double.self, forKey: .idleTTL) ?? d.idleTTL
+        photoSide = try c.decodeIfPresent(Int.self, forKey: .photoSide) ?? d.photoSide
+        photoQuality = try c.decodeIfPresent(Double.self, forKey: .photoQuality) ?? d.photoQuality
+        photoBudget = try c.decodeIfPresent(Int.self, forKey: .photoBudget) ?? d.photoBudget
+        interactiveOnly = try c.decodeIfPresent(Bool.self, forKey: .interactiveOnly) ?? d.interactiveOnly
+        hideKeyboardKeys = try c.decodeIfPresent(Bool.self, forKey: .hideKeyboardKeys) ?? d.hideKeyboardKeys
+        maxNodes = try c.decodeIfPresent(Int.self, forKey: .maxNodes) ?? d.maxNodes
+        autoImage = try c.decodeIfPresent(Bool.self, forKey: .autoImage) ?? d.autoImage
+        guardEnabled = try c.decodeIfPresent(Bool.self, forKey: .guardEnabled) ?? d.guardEnabled
+    }
 
     static let slot = "bridge.limits"
     @MainActor static var saved: Self {
