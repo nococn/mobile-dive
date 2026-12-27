@@ -45,6 +45,10 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          if ! xcrun metal -v >/dev/null 2>&1; then
+            echo "Installing MetalToolchain component..."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
 
       - name: Install XcodeGen, Rust 1.95.0 and the iOS target
         run: |
